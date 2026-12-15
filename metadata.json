@@ -1,0 +1,6 @@
+{
+  "name": "Cayra.Ai",
+  "description": "Cayra.Ai is a professional multilingual AI assistant powered by Google Gemini supporting Arabic, English, and French.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
