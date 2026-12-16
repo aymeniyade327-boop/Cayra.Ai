@@ -13,16 +13,20 @@ import {
   Edit3,
   FileText,
   ImagePlus,
+  Loader2,
   LogOut,
   Menu,
   MessageSquare,
   PanelLeftClose,
+  Pause,
+  Play,
   Plus,
   RotateCcw,
   Search,
   Sparkles,
   Square,
   Trash2,
+  Volume2,
   X,
 } from 'lucide-react';
 import { auth } from '../lib/firebase';
@@ -47,6 +51,10 @@ import {
   serializeGeneratedImageMessage,
 } from '../lib/generatedImageFormat';
 import { cacheGeneratedImage } from '../lib/imageCache';
+import {
+  CayraVoicePlayer,
+  type VoicePlaybackState,
+} from '../lib/voiceService';
 import type {
   ChatMessage,
   Conversation,
@@ -218,6 +226,10 @@ export function ChatWorkspace({
     | null
   >(null);
 
+  // TTS playback state
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const [playbackState, setPlaybackState] = useState<VoicePlaybackState>('idle');
+
   const abortControllerRef = useRef<AbortController | null>(null);
   const isSubmittingRef = useRef(false);
   const liveImageUrlsRef = useRef<Record<string, string>>({});
@@ -225,6 +237,7 @@ export function ChatWorkspace({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const voicePlayerRef = useRef<CayraVoicePlayer | null>(null);
   const isBusy = isStreaming || isGeneratingImage;
 
   const activeConversation = useMemo(
@@ -283,10 +296,17 @@ export function ChatWorkspace({
     });
   }, [messages.length, pendingUserText, streamingAssistantText, isBusy]);
 
-  // Cancel any active generation stream when leaving workspace
+  // Initialize shared voice output player and clean up on unmount
   useEffect(() => {
+    const player = new CayraVoicePlayer((id, state) => {
+      setSpeakingMessageId(id);
+      setPlaybackState(state);
+    });
+    voicePlayerRef.current = player;
+
     return () => {
       abortControllerRef.current?.abort();
+      player.stop();
     };
   }, []);
 
@@ -334,12 +354,17 @@ export function ChatWorkspace({
     [filteredConversations],
   );
 
+  const stopVoicePlayback = () => {
+    voicePlayerRef.current?.stop();
+  };
+
   const handleNewChat = () => {
     if (isBusy) {
       abortControllerRef.current?.abort();
       setIsStreaming(false);
       setIsGeneratingImage(false);
     }
+    stopVoicePlayback();
     setActiveConversationId(null);
     setMessages([]);
     setPendingUserText(null);
@@ -361,6 +386,7 @@ export function ChatWorkspace({
       setIsStreaming(false);
       setIsGeneratingImage(false);
     }
+    stopVoicePlayback();
     setActiveConversationId(convId);
     setPendingUserText(null);
     setStreamingAssistantText('');
@@ -661,6 +687,7 @@ export function ChatWorkspace({
     }
 
     isSubmittingRef.current = true;
+
     if (!rawPrompt) {
       setInputText('');
       setPendingAttachment(null);
@@ -773,6 +800,15 @@ export function ChatWorkspace({
     }
   };
 
+  const handleSpeakMessage = (msgId: string, content: string) => {
+    setChatError(null);
+    void voicePlayerRef.current?.speak({
+      id: msgId,
+      rawText: content,
+      onError: (errMsg) => setChatError(errMsg),
+    });
+  };
+
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
@@ -782,6 +818,7 @@ export function ChatWorkspace({
 
   const handleSignOut = async () => {
     abortControllerRef.current?.abort();
+    stopVoicePlayback();
     try {
       await signOut(auth);
     } catch (err) {
@@ -1186,7 +1223,7 @@ export function ChatWorkspace({
                         ) : (
                           <>
                             <MarkdownMessage content={msg.content} />
-                            <div className="flex items-center gap-2 pt-1">
+                            <div className="flex flex-wrap items-center gap-2 pt-1">
                               <button
                                 type="button"
                                 onClick={() => void handleCopyMessage(msg.id, msg.content)}
@@ -1204,6 +1241,55 @@ export function ChatWorkspace({
                                   </>
                                 )}
                               </button>
+
+                              {speakingMessageId === msg.id ? (
+                                <>
+                                  {playbackState === 'loading' ? (
+                                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-blue-200 bg-blue-50 text-xs font-medium text-blue-700">
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      <span>Preparing audio...</span>
+                                    </span>
+                                  ) : playbackState === 'paused' ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => voicePlayerRef.current?.resume()}
+                                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-neutral-950 text-white text-xs font-medium hover:bg-neutral-800 transition-colors cursor-pointer"
+                                    >
+                                      <Play className="w-3.5 h-3.5 fill-current" />
+                                      <span>Resume</span>
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => voicePlayerRef.current?.pause()}
+                                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-neutral-950 text-white text-xs font-medium hover:bg-neutral-800 transition-colors cursor-pointer"
+                                    >
+                                      <Pause className="w-3.5 h-3.5" />
+                                      <span>Pause</span>
+                                    </button>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    onClick={() => voicePlayerRef.current?.stop()}
+                                    aria-label="Stop reading response"
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-600 hover:text-slate-950 hover:border-slate-300 transition-colors cursor-pointer"
+                                  >
+                                    <Square className="w-3 h-3 fill-current" />
+                                    <span>Stop</span>
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSpeakMessage(msg.id, msg.content)}
+                                  aria-label="Listen to response"
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-600 hover:text-blue-700 hover:border-blue-300 hover:bg-blue-50/50 transition-colors cursor-pointer"
+                                >
+                                  <Volume2 className="w-3.5 h-3.5" />
+                                  <span>Listen</span>
+                                </button>
+                              )}
                             </div>
                           </>
                         )}
@@ -1373,8 +1459,8 @@ export function ChatWorkspace({
                 className="w-full resize-none bg-transparent px-2 py-1.5 text-[15px] text-slate-900 placeholder:text-slate-400 focus:outline-none max-h-[220px] bm-scroll leading-relaxed"
               />
 
-              <div className="flex items-center justify-between gap-3 pt-2 px-1">
-                <div className="flex items-center gap-2.5">
+              <div className="flex items-center justify-between gap-2 sm:gap-3 pt-2 px-1">
+                <div className="flex items-center gap-2 sm:gap-2.5 flex-wrap">
                   <div ref={plusMenuRef} className="relative">
                     <button
                       type="button"
@@ -1440,27 +1526,29 @@ export function ChatWorkspace({
                   )}
                 </div>
 
-                {isBusy ? (
-                  <button
-                    type="button"
-                    onClick={handleStopStreaming}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-neutral-950 text-white text-xs font-medium hover:bg-neutral-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Square className="w-3.5 h-3.5 fill-current" />
-                    <span>Stop</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void sendMessage()}
-                    disabled={!inputText.trim() && !pendingAttachment}
-                    aria-label={isImageMode ? 'Generate image' : 'Send message'}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-neutral-950 text-white text-xs font-medium hover:bg-neutral-800 disabled:bg-slate-200 disabled:text-slate-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
-                  >
-                    <span>{isImageMode ? 'Generate' : 'Send'}</span>
-                    <ArrowUp className="w-3.5 h-3.5" />
-                  </button>
-                )}
+                <div className="flex items-center gap-2 shrink-0">
+                  {isBusy ? (
+                    <button
+                      type="button"
+                      onClick={handleStopStreaming}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-neutral-950 text-white text-xs font-medium hover:bg-neutral-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                      <span>Stop</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void sendMessage()}
+                      disabled={!inputText.trim() && !pendingAttachment}
+                      aria-label={isImageMode ? 'Generate image' : 'Send message'}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-neutral-950 text-white text-xs font-medium hover:bg-neutral-800 disabled:bg-slate-200 disabled:text-slate-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <span>{isImageMode ? 'Generate' : 'Send'}</span>
+                      <ArrowUp className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
             <p className="mt-2 text-center text-[11px] text-slate-400">

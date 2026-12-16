@@ -1,5 +1,9 @@
 import { auth } from './firebase';
 import { applyCayraWatermark } from './imageWatermark';
+import {
+  detectSpokenLanguageDetails,
+  type DetectedSpokenLanguage,
+} from './languageDetection';
 import type { LanguageMode } from '../types';
 
 export interface ApiChatMessage {
@@ -160,6 +164,7 @@ async function readErrorFromResponse(response: Response, lang: ErrorLang): Promi
 export async function streamGeminiResponse(params: {
   messages: ApiChatMessage[];
   language: LanguageMode;
+  spokenLanguageHint?: string;
   attachment?: ChatImageAttachment | null;
   signal: AbortSignal;
   onChunk: (delta: string) => void;
@@ -191,6 +196,7 @@ export async function streamGeminiResponse(params: {
           body: JSON.stringify({
             messages: compactMessages,
             language: params.language,
+            ...(params.spokenLanguageHint ? { spokenLanguageHint: params.spokenLanguageHint } : {}),
             ...(params.attachment ? { attachment: params.attachment } : {}),
           }),
           signal: timed.signal,
@@ -436,4 +442,79 @@ export async function generateFreeImage(params: {
   } finally {
     timed.cleanup();
   }
+}
+
+export interface TranscribeAudioResult {
+  text: string;
+  detected: DetectedSpokenLanguage;
+}
+
+export async function transcribeAudioBase64(params: {
+  audioBase64: string;
+  mimeType: string;
+  languageHint?: string;
+}): Promise<TranscribeAudioResult> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Please sign in with Google to use voice input.');
+  }
+
+  const token = await user.getIdToken();
+  const res = await fetch('/api/transcribe', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(params),
+  });
+
+  if (!res.ok) {
+    const errText = await readErrorFromResponse(res, 'English');
+    throw new Error(errText);
+  }
+
+  const data = (await res.json()) as {
+    text?: string;
+    detected?: DetectedSpokenLanguage;
+  };
+  const text = (data.text ?? '').trim();
+  const detected =
+    data.detected ??
+    detectSpokenLanguageDetails(
+      text,
+      params.languageHint && params.languageHint !== 'auto' ? params.languageHint : undefined,
+    );
+  return { text, detected };
+}
+
+export async function synthesizeGeminiSpeech(params: {
+  text: string;
+  languageCode?: string;
+}): Promise<{ audioBase64: string; mimeType: string; language: string }> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Please sign in with Google to use voice playback.');
+  }
+
+  const errLang = detectPromptErrorLanguage(params.text);
+  const token = await user.getIdToken();
+  const res = await fetch('/api/tts', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      text: params.text,
+      ...(params.languageCode ? { languageCode: params.languageCode } : {}),
+    }),
+  });
+
+  if (!res.ok) {
+    const errText = await readErrorFromResponse(res, errLang);
+    throw new Error(errText);
+  }
+
+  return (await res.json()) as { audioBase64: string; mimeType: string; language: string };
 }

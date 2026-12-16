@@ -7,6 +7,10 @@ import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth, type Auth } from 'firebase-admin/auth';
+import {
+  detectSpokenLanguageDetails,
+  mapLanguageCodeToTtsLocale,
+} from './_languageDetection.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,11 +18,23 @@ const require = createRequire(import.meta.url);
 
 const GEMINI_FAST_MODEL = 'gemini-3.5-flash-lite';
 const GEMINI_FALLBACK_MODEL = 'gemini-4-hydrogen';
+const GEMINI_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+const GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 const MAX_HISTORY_TURNS = 16;
 const MAX_HISTORY_CHAR_BUDGET = 28000;
 const MAX_MESSAGE_LENGTH = 50000;
 const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const MAX_IMAGE_BASE64_LENGTH = 5 * 1024 * 1024; // ~3.7MB binary image
+const ALLOWED_AUDIO_MIME_TYPES = new Set([
+  'audio/webm',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/ogg',
+]);
+const MAX_AUDIO_BASE64_LENGTH = 7 * 1024 * 1024; // ~5MB audio clip
+const MAX_TTS_TEXT_LENGTH = 3500;
 const MAX_IMAGE_PROMPT_LENGTH = 1500;
 const GENERATED_IMAGES_DIR = path.resolve('/tmp', 'cayra-generated-images');
 const MAX_CACHED_GENERATED_IMAGES = 100;
@@ -85,20 +101,49 @@ function getAdminAuth(): Auth {
   return cachedAdminAuth;
 }
 
+let cachedAiClient: GoogleGenAI | null = null;
+let cachedAiKey = '';
+let cachedAudioClient: GoogleGenAI | null = null;
+let cachedAudioKey = '';
+
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
-  // Always instantiate cleanly or reuse when key matches
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  if (!cachedAiClient || cachedAiKey !== apiKey) {
+    cachedAiKey = apiKey;
+    cachedAiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
-  });
+    });
+  }
+  return cachedAiClient;
+}
+
+function getGeminiAudioClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+  if (!cachedAudioClient || cachedAudioKey !== apiKey) {
+    cachedAudioKey = apiKey;
+    // Audio transcription & TTS require v1beta on @google/genai >= 3.0.0
+    cachedAudioClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedAudioClient;
 }
 
 function ensureGeneratedImagesDir(): void {
@@ -671,11 +716,21 @@ function detectConversationLanguage(messages: IncomingMessage[]): DetectedLangua
   return null;
 }
 
-function buildSystemInstruction(messages: IncomingMessage[]): string {
+function buildSystemInstruction(
+  messages: IncomingMessage[],
+  spokenLanguageHint?: string,
+): string {
   const latestMsg = messages[messages.length - 1];
   const latestProse = stripNonProseForDetection(latestMsg.content);
   const detectedLang = detectConversationLanguage(messages);
-  const allowBilingual = requestsBilingualOrTranslation(latestProse);
+  const cleanSpokenHint =
+    typeof spokenLanguageHint === 'string' &&
+    spokenLanguageHint.trim() &&
+    spokenLanguageHint.trim().toLowerCase() !== 'auto'
+      ? spokenLanguageHint.trim()
+      : undefined;
+  const spokenDetails = detectSpokenLanguageDetails(latestMsg.content, cleanSpokenHint);
+  const allowBilingual = requestsBilingualOrTranslation(latestProse) || spokenDetails.isMixed;
   const exactSalam = isExactSalamGreeting(latestMsg.content);
   const exactEnglishGreeting = isExactEnglishGreeting(latestMsg.content);
   const exactFrenchGreeting = isExactFrenchGreeting(latestMsg.content);
@@ -684,7 +739,31 @@ function buildSystemInstruction(messages: IncomingMessage[]): string {
     'You are Cayra.Ai, a fast, accurate, intelligent multilingual AI assistant.',
   ];
 
-  if (detectedLang === 'Arabic') {
+  if (spokenDetails.isMixed) {
+    lines.push(
+      `CRITICAL LANGUAGE MATCH — MIXED SPEECH (${spokenDetails.languages.join(' + ')}):`,
+      `- The user spoke/wrote naturally using mixed languages (${spokenDetails.languages.join(' + ')}), led by ${spokenDetails.primaryLanguage}.`,
+      '- Ignore earlier turns if the user switched languages.',
+      `- Respond naturally in ${spokenDetails.primaryLanguage}${spokenDetails.dialect === 'algerian' ? ' (الدارجة الجزائرية الواضحة)' : ''}, understanding all mixed words accurately without translating everything into English or an unrelated language.`,
+    );
+  } else if (spokenDetails.dialect === 'algerian') {
+    lines.push(
+      'CRITICAL LANGUAGE MATCH — ALGERIAN ARABIC (الدارجة الجزائرية):',
+      '- The user is communicating in Algerian Arabic (الدارجة الجزائرية). Ignore the language of any earlier turns if they were in another language.',
+      '- Respond naturally, politely, and clearly in Algerian Arabic (الدارجة الجزائرية) matching the user\'s dialect and tone, written cleanly in Arabic script.',
+      '- Never switch to English or reply in a different language unless the user explicitly asks for translation or programming code.',
+    );
+  } else if (
+    spokenDetails.dialect === 'egyptian' ||
+    spokenDetails.dialect === 'gulf' ||
+    spokenDetails.dialect === 'levantine'
+  ) {
+    lines.push(
+      `CRITICAL LANGUAGE MATCH — ${spokenDetails.primaryLanguage.toUpperCase()}:`,
+      `- The user is communicating in ${spokenDetails.primaryLanguage}. Ignore earlier turns if they were in another language.`,
+      `- Respond naturally and respectfully in ${spokenDetails.primaryLanguage} (or clear accessible Arabic matching their style) in Arabic script.`,
+    );
+  } else if (detectedLang === 'Arabic') {
     lines.push(
       'CRITICAL LANGUAGE LOCK — ARABIC ONLY:',
       '- The user message is in Arabic. Ignore the language of any earlier turns if they were in another language.',
@@ -737,9 +816,20 @@ function buildSystemInstruction(messages: IncomingMessage[]): string {
         '- STRICT MONOLINGUAL RULE: NEVER mix Arabic or French words into your English response unless the user explicitly asks for translation, bilingual content, or programming code.',
       );
     }
+  } else if (
+    spokenDetails.primaryLanguage &&
+    spokenDetails.primaryLanguage !== 'Auto-Detected'
+  ) {
+    lines.push(
+      `CRITICAL LANGUAGE LOCK — ${spokenDetails.primaryLanguage.toUpperCase()} ONLY:`,
+      `- The user message is in ${spokenDetails.primaryLanguage}. Ignore the language of any earlier turns if they were in another language.`,
+      `- Write your ENTIRE response 100% in natural, accurate ${spokenDetails.primaryLanguage}. Never switch to English.`,
+    );
   } else {
     lines.push(
-      '- Detect the exact language of the user\'s latest message and respond exclusively in that language without mixing languages.',
+      'CRITICAL UNIVERSAL LANGUAGE MATCH:',
+      '- Detect the exact language (and dialect, if applicable) of the user\'s latest message—ignoring earlier turns if the user switched languages.',
+      '- Respond exclusively in that exact same language and register without assuming or defaulting to English.',
     );
   }
 
@@ -1055,6 +1145,8 @@ export function createApiApp() {
 
     const messages = compactConversationHistory(validatedMessages);
     const detectedLang = detectConversationLanguage(messages);
+    const spokenLanguageHint =
+      typeof body?.spokenLanguageHint === 'string' ? body.spokenLanguageHint.trim() : undefined;
 
     let ai: GoogleGenAI;
     try {
@@ -1066,7 +1158,7 @@ export function createApiApp() {
       return;
     }
 
-    const systemInstruction = buildSystemInstruction(messages);
+    const systemInstruction = buildSystemInstruction(messages, spokenLanguageHint);
 
     const interactionSteps = messages.map((msg, index) => {
       const isLastUser = index === messages.length - 1 && msg.role === 'user';
@@ -1518,6 +1610,151 @@ export function createApiApp() {
     res.setHeader('Content-Type', item.mimeType);
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.send(item.buffer);
+  });
+
+  app.post('/api/transcribe', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const rawMime = typeof body?.mimeType === 'string' ? body.mimeType.split(';')[0].trim().toLowerCase() : '';
+    const audioBase64 = typeof body?.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+    const rawLanguageHint = typeof body?.languageHint === 'string' ? body.languageHint.trim() : 'auto';
+    const languageHint = rawLanguageHint || 'auto';
+
+    if (!ALLOWED_AUDIO_MIME_TYPES.has(rawMime)) {
+      res.status(400).json({ error: 'Unsupported audio format for transcription.' });
+      return;
+    }
+    if (!audioBase64 || audioBase64.length > MAX_AUDIO_BASE64_LENGTH || !/^[A-Za-z0-9+/=]+$/.test(audioBase64)) {
+      res.status(400).json({ error: 'Invalid or oversized audio recording.' });
+      return;
+    }
+
+    const isAuto = languageHint.toLowerCase() === 'auto';
+    const hintInstruction = isAuto
+      ? [
+          'Automatically identify the exact spoken language(s) and dialect without assuming English.',
+          'Support Arabic (Modern Standard Arabic and dialects especially Algerian Arabic / Darja), English, French, Spanish, German, Italian, Portuguese, Turkish, Tamazight, Russian, Japanese, Korean, Chinese, Hindi, and mixed-language speech (code-switching such as Arabic + French or Arabic + English).',
+          'Transcribe verbatim in the speaker\'s original language(s) and script(s) without translating or changing words.',
+        ].join(' ')
+      : `The speaker selected or corrected the language hint to "${languageHint}". Transcribe the spoken audio verbatim in that language/dialect without translating, preserving any natural mixed-language terms accurately.`;
+
+    const promptText = `Transcribe the spoken audio verbatim. ${hintInstruction} Output ONLY the transcribed text without commentary, labels, or quotes.`;
+
+    try {
+      let transcript = '';
+      try {
+        const audioAi = getGeminiAudioClient();
+        const interaction = await audioAi.interactions.create({
+          model: GEMINI_TRANSCRIBE_MODEL,
+          input: [
+            {
+              type: 'audio',
+              data: audioBase64,
+              mime_type: rawMime,
+            },
+            {
+              type: 'text',
+              text: promptText,
+            },
+          ],
+          store: false,
+        });
+        transcript = (interaction.output_text ?? '').trim();
+      } catch (primaryErr) {
+        if (!isRetryableError(primaryErr)) {
+          throw primaryErr;
+        }
+        // Reliable fallback to gemini-3.5-flash-lite if transcribe model experiences transient load/429
+        const ai = getGeminiClient();
+        const fallbackInteraction = await ai.interactions.create({
+          model: GEMINI_FAST_MODEL,
+          input: [
+            {
+              type: 'audio',
+              data: audioBase64,
+              mime_type: rawMime,
+            },
+            {
+              type: 'text',
+              text: promptText,
+            },
+          ],
+          store: false,
+        });
+        transcript = (fallbackInteraction.output_text ?? '').trim();
+      }
+
+      const detected = detectSpokenLanguageDetails(transcript, isAuto ? undefined : languageHint);
+      res.json({
+        text: transcript,
+        detected,
+      });
+    } catch (err) {
+      const hintLang: DetectedLanguage =
+        languageHint.toLowerCase().startsWith('ar')
+          ? 'Arabic'
+          : languageHint.toLowerCase().startsWith('fr')
+            ? 'French'
+            : null;
+      const mapped = extractReadableError(err, hintLang);
+      console.error('[Cayra /api/transcribe]', mapped.status, err instanceof Error ? err.message.slice(0, 140) : String(err));
+      res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
+  app.post('/api/tts', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const rawText = typeof body?.text === 'string' ? body.text.trim() : '';
+    const requestedLang = typeof body?.languageCode === 'string' ? body.languageCode.trim() : '';
+    if (!rawText) {
+      res.status(400).json({ error: 'Text is required for speech synthesis.' });
+      return;
+    }
+
+    const cleanText = rawText.slice(0, MAX_TTS_TEXT_LENGTH);
+    const detectedLang = detectMessageLanguage(cleanText);
+    const spokenDetails = detectSpokenLanguageDetails(cleanText, requestedLang || undefined);
+    const speechLanguage = mapLanguageCodeToTtsLocale(
+      spokenDetails.code || requestedLang || (detectedLang === 'Arabic' ? 'ar-XA' : detectedLang === 'French' ? 'fr-FR' : 'en-US'),
+    );
+
+    try {
+      const audioAi = getGeminiAudioClient();
+      const interaction = await audioAi.interactions.create({
+        model: GEMINI_TTS_MODEL,
+        input: [
+          {
+            type: 'text',
+            text: cleanText,
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: speechLanguage,
+              voice: 'Kore',
+            },
+          ],
+        },
+        store: false,
+      });
+
+      const audioData = interaction.output_audio?.data;
+      if (!audioData) {
+        res.status(502).json({ error: 'Speech synthesis did not return audio.' });
+        return;
+      }
+
+      res.json({
+        audioBase64: audioData,
+        mimeType: 'audio/wav',
+        language: speechLanguage,
+      });
+    } catch (err) {
+      const mapped = extractReadableError(err, detectedLang);
+      console.error('[Cayra /api/tts]', mapped.status, err instanceof Error ? err.message.slice(0, 140) : String(err));
+      res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
   app.use('/api', (_req: Request, res: Response) => {
