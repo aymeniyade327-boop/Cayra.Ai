@@ -61,15 +61,31 @@ export function GeneratedImageCard({
       if (cached) {
         setImgSrc(cached);
         setLoadFailed(false);
-      } else {
-        const remoteUrl = `/api/images/${encodeURIComponent(meta.id)}`;
-        const watermarked = await applyCayraWatermark(remoteUrl, meta.mimeType);
+        return;
+      }
+
+      const remoteUrl = `/api/images/${encodeURIComponent(meta.id)}`;
+      try {
+        const res = await fetch(remoteUrl);
+        if (!res.ok) {
+          if (!cancelled) setLoadFailed(true);
+          return;
+        }
+        const blob = await res.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        const watermarked = await applyCayraWatermark(objectUrl, meta.mimeType);
+        URL.revokeObjectURL(objectUrl);
+
         if (cancelled) return;
         if (watermarked.startsWith('data:')) {
           void cacheGeneratedImage(meta.id, watermarked);
+          setImgSrc(watermarked);
+          setLoadFailed(false);
+        } else {
+          setLoadFailed(true);
         }
-        setImgSrc(watermarked);
-        setLoadFailed(false);
+      } catch {
+        if (!cancelled) setLoadFailed(true);
       }
     })();
 
@@ -85,26 +101,17 @@ export function GeneratedImageCard({
       const ext = meta.mimeType === 'image/png' ? 'png' : meta.mimeType === 'image/webp' ? 'webp' : 'jpg';
       const filename = `cayra-${meta.id.slice(0, 8)}.${ext}`;
 
-      if (imgSrc.startsWith('data:')) {
-        const a = document.createElement('a');
-        a.href = imgSrc;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-      } else {
-        const res = await fetch(imgSrc);
-        if (!res.ok) throw new Error('Download failed');
-        const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
-      }
+      const res = await fetch(imgSrc);
+      if (!res.ok) throw new Error('Download failed');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch {
       // Ignore download failure
     } finally {

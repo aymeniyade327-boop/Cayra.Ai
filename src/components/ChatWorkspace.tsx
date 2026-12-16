@@ -198,6 +198,7 @@ export function ChatWorkspace({
   const [chatError, setChatError] = useState<string | null>(null);
   const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
   const [lastFailedAction, setLastFailedAction] = useState<'chat' | 'image'>('chat');
+  const [lastFailedAttachment, setLastFailedAttachment] = useState<{ mimeType: string; data: string } | null>(null);
 
   // Sidebar & Rename / Delete states
   const [isDesktopSidebarOpen, setIsDesktopSidebarOpen] = useState(true);
@@ -218,6 +219,7 @@ export function ChatWorkspace({
   >(null);
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const isSubmittingRef = useRef(false);
   const liveImageUrlsRef = useRef<Record<string, string>>({});
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -472,15 +474,26 @@ export function ChatWorkspace({
     }
   };
 
-  const handleGenerateImage = async (rawPrompt?: string) => {
-    const prompt = (rawPrompt ?? inputText).trim();
-    if (!prompt || isBusy) return;
+  const handleGenerateImage = async (
+    rawPrompt?: string,
+    attachmentOverride?: { mimeType: string; data: string } | null,
+  ) => {
+    const activeImageAttachment =
+      attachmentOverride !== undefined
+        ? attachmentOverride
+        : !rawPrompt && pendingAttachment?.kind === 'image'
+          ? { mimeType: pendingAttachment.mimeType, data: pendingAttachment.data }
+          : null;
+
+    const prompt = (rawPrompt ?? inputText).trim() || (activeImageAttachment ? 'Enhance and reimagine this image' : '');
+    if (!prompt || isBusy || isSubmittingRef.current) return;
 
     if (prompt.length > 1500) {
       setChatError('Please keep image descriptions under 1,500 characters.');
       return;
     }
 
+    isSubmittingRef.current = true;
     if (!rawPrompt) {
       setInputText('');
       setPendingAttachment(null);
@@ -488,6 +501,7 @@ export function ChatWorkspace({
     }
     setChatError(null);
     setLastFailedPrompt(null);
+    setLastFailedAttachment(null);
     setLastFailedAction('image');
     setPendingUserText(prompt);
     setIsGeneratingImage(true);
@@ -501,6 +515,7 @@ export function ChatWorkspace({
     try {
       const result = await generateFreeImage({
         prompt,
+        attachment: activeImageAttachment,
         signal: controller.signal,
       });
 
@@ -550,18 +565,20 @@ export function ChatWorkspace({
             : 'Unable to generate image right now. Please try again.';
         setChatError(msg);
         setLastFailedPrompt(prompt);
+        setLastFailedAttachment(activeImageAttachment);
         setLastFailedAction('image');
         setPendingUserText(null);
       }
     } finally {
+      isSubmittingRef.current = false;
       setIsGeneratingImage(false);
       abortControllerRef.current = null;
     }
   };
 
   const handleGenerateImageButtonClick = () => {
-    if (isBusy) return;
-    if (inputText.trim()) {
+    if (isBusy || isSubmittingRef.current) return;
+    if (inputText.trim() || pendingAttachment?.kind === 'image') {
       void handleGenerateImage();
       return;
     }
@@ -569,8 +586,13 @@ export function ChatWorkspace({
     window.setTimeout(() => textareaRef.current?.focus(), 40);
   };
 
-  const sendMessage = async (rawPrompt?: string) => {
-    if (!rawPrompt && isImageMode && !pendingAttachment) {
+  const sendMessage = async (
+    rawPrompt?: string,
+    retryImageAttachment?: { mimeType: string; data: string } | null,
+  ) => {
+    if (isBusy || isSubmittingRef.current) return;
+
+    if (!rawPrompt && isImageMode && (!pendingAttachment || pendingAttachment.kind === 'image')) {
       await handleGenerateImage();
       return;
     }
@@ -578,10 +600,24 @@ export function ChatWorkspace({
     const typedPrompt = (rawPrompt ?? inputText).trim();
     const activeAttachment = rawPrompt ? null : pendingAttachment;
 
-    if ((!typedPrompt && !activeAttachment) || isBusy) return;
+    if (!typedPrompt && !activeAttachment && !retryImageAttachment) return;
+
+    // Support image editing directly when user attaches an image and explicitly asks to edit/restyle it
+    const isImageEditRequest =
+      activeAttachment?.kind === 'image' &&
+      /\b(edit|modify|change|transform|restyle|turn into|make it|add|remove|replace|convert)\b|(?:\b(?:modifie|change|transforme|ajoute|retire)\b)|(?:عدّل|عدل|غيّر|غير|حوّل|حول|أضف|اضف|احذف|اجعل)/i.test(
+        typedPrompt,
+      );
+    if (isImageEditRequest && activeAttachment?.kind === 'image') {
+      await handleGenerateImage(undefined, {
+        mimeType: activeAttachment.mimeType,
+        data: activeAttachment.data,
+      });
+      return;
+    }
 
     // If user typed a direct image request in normal chat (with no file/image attachment), generate the image directly
-    if (!activeAttachment && (!rawPrompt || lastFailedAction === 'image') && detectDirectImageRequest(typedPrompt)) {
+    if (!activeAttachment && !retryImageAttachment && (!rawPrompt || lastFailedAction === 'image') && detectDirectImageRequest(typedPrompt)) {
       if (!rawPrompt) {
         setInputText('');
       }
@@ -590,7 +626,7 @@ export function ChatWorkspace({
     }
 
     let prompt = typedPrompt;
-    let imagePayload: { mimeType: string; data: string } | null = null;
+    let imagePayload: { mimeType: string; data: string } | null = retryImageAttachment ?? null;
 
     if (activeAttachment?.kind === 'text') {
       const fileSection = `[Attached file: ${activeAttachment.name}]\n\`\`\`\n${activeAttachment.content}\n\`\`\``;
@@ -624,12 +660,14 @@ export function ChatWorkspace({
       return;
     }
 
+    isSubmittingRef.current = true;
     if (!rawPrompt) {
       setInputText('');
       setPendingAttachment(null);
     }
     setChatError(null);
     setLastFailedPrompt(null);
+    setLastFailedAttachment(null);
     setLastFailedAction('chat');
     setPendingUserText(prompt);
     setStreamingAssistantText('');
@@ -693,7 +731,6 @@ export function ChatWorkspace({
         err instanceof DOMException && err.name === 'AbortError';
 
       if (isAbort) {
-        // If user stopped mid-stream and some partial text exists, create conversation if needed and persist partial turn
         if (accumulated.trim()) {
           try {
             if (!targetConversationId) {
@@ -725,10 +762,12 @@ export function ChatWorkspace({
             : 'Unable to reach Cayra.Ai right now. Please try again.';
         setChatError(msg);
         setLastFailedPrompt(prompt);
+        setLastFailedAttachment(imagePayload);
         setPendingUserText(null);
         setStreamingAssistantText('');
       }
     } finally {
+      isSubmittingRef.current = false;
       setIsStreaming(false);
       abortControllerRef.current = null;
     }
@@ -1003,7 +1042,7 @@ export function ChatWorkspace({
   );
 
   return (
-    <div className="h-screen w-full bg-white flex overflow-hidden">
+    <div className="h-screen h-dvh w-full bg-white flex overflow-hidden">
       {/* Desktop Sidebar */}
       {isDesktopSidebarOpen && (
         <aside className="hidden lg:block w-72 shrink-0 h-full">
@@ -1254,8 +1293,8 @@ export function ChatWorkspace({
                         type="button"
                         onClick={() =>
                           void (lastFailedAction === 'image'
-                            ? handleGenerateImage(lastFailedPrompt)
-                            : sendMessage(lastFailedPrompt))
+                            ? handleGenerateImage(lastFailedPrompt, lastFailedAttachment)
+                            : sendMessage(lastFailedPrompt, lastFailedAttachment))
                         }
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-neutral-950 text-white text-xs font-medium hover:bg-neutral-800 shrink-0 cursor-pointer"
                       >
