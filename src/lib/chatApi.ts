@@ -1,4 +1,5 @@
 import { auth } from './firebase';
+import { applyCayraWatermark } from './imageWatermark';
 import type { LanguageMode } from '../types';
 
 export interface ApiChatMessage {
@@ -183,5 +184,10 @@ export async function generateFreeImage(params: {
     throw new Error(errorText);
   }
 
-  return (await response.json()) as GeneratedImageResult;
+  const result = (await response.json()) as GeneratedImageResult;
+  const watermarkedDataUrl = await applyCayraWatermark(result.imageDataUrl, result.mimeType);
+  return {
+    ...result,
+    imageDataUrl: watermarkedDataUrl,
+  };
 }

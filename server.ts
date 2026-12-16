@@ -12,21 +12,26 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 // Load Firebase project configuration for ID token verification (requires no IAM)
-const firebaseConfigPath = path.resolve(__dirname, 'firebase-applet-config.json');
-if (!fs.existsSync(firebaseConfigPath)) {
-  throw new Error('Missing firebase-applet-config.json');
-}
-const firebaseConfig = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf-8')) as {
-  projectId: string;
-};
+const candidateConfigPaths = [
+  path.resolve(__dirname, 'firebase-applet-config.json'),
+  path.resolve(process.cwd(), 'firebase-applet-config.json'),
+];
+const resolvedConfigPath = candidateConfigPaths.find((p) => fs.existsSync(p));
+const fileProjectId = resolvedConfigPath
+  ? (JSON.parse(fs.readFileSync(resolvedConfigPath, 'utf-8')) as { projectId?: string }).projectId
+  : undefined;
+const projectId =
+  process.env.FIREBASE_PROJECT_ID ||
+  process.env.VITE_FIREBASE_PROJECT_ID ||
+  fileProjectId;
 
-if (!firebaseConfig.projectId || firebaseConfig.projectId === 'remixed-project-id') {
+if (!projectId || projectId === 'remixed-project-id') {
   throw new Error('Firebase projectId is not configured in firebase-applet-config.json');
 }
 
 const adminApp = getApps().length
   ? getApp()
-  : initializeApp({ projectId: firebaseConfig.projectId });
+  : initializeApp({ projectId });
 const adminAuth = getAuth(adminApp);
 
 const GEMINI_FAST_MODEL = 'gemini-3.5-flash-lite';
@@ -822,7 +827,7 @@ function extractReadableError(err: unknown): { status: number; message: string }
   };
 }
 
-async function startServer() {
+export function createApiApp() {
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '6mb' }));
@@ -1229,6 +1234,12 @@ async function startServer() {
     res.send(item.buffer);
   });
 
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
+
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const { createServer } = await import('vite');
@@ -1251,7 +1262,9 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start Cayra.Ai server:', err);
-  process.exit(1);
-});
+if (process.env.VERCEL !== '1') {
+  startServer().catch((err) => {
+    console.error('Failed to start Cayra.Ai server:', err);
+    process.exit(1);
+  });
+}

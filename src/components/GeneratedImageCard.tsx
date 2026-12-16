@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Download, RefreshCw } from 'lucide-react';
 import type { GeneratedImageMeta } from '../lib/generatedImageFormat';
-import { getCachedGeneratedImage } from '../lib/imageCache';
+import { cacheGeneratedImage, getCachedGeneratedImage } from '../lib/imageCache';
+import { applyCayraWatermark } from '../lib/imageWatermark';
 import { detectTextDirection } from './MarkdownMessage';
 
 interface GeneratedImageCardProps {
@@ -61,7 +62,13 @@ export function GeneratedImageCard({
         setImgSrc(cached);
         setLoadFailed(false);
       } else {
-        setImgSrc(`/api/images/${encodeURIComponent(meta.id)}`);
+        const remoteUrl = `/api/images/${encodeURIComponent(meta.id)}`;
+        const watermarked = await applyCayraWatermark(remoteUrl, meta.mimeType);
+        if (cancelled) return;
+        if (watermarked.startsWith('data:')) {
+          void cacheGeneratedImage(meta.id, watermarked);
+        }
+        setImgSrc(watermarked);
         setLoadFailed(false);
       }
     })();
@@ -69,7 +76,7 @@ export function GeneratedImageCard({
     return () => {
       cancelled = true;
     };
-  }, [meta.id, initialDataUrl]);
+  }, [meta.id, meta.mimeType, initialDataUrl]);
 
   const handleDownload = async () => {
     if (!imgSrc || downloading) return;
